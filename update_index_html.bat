@@ -8,7 +8,7 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-echo 正在抓取最新 006208.TW、TSM、^SOX 與台指期夜盤資料並更新 index.html...
+echo 正在抓取最新 006208.TW、TSM、^SOX 資料並更新 index.html 與每日預測存檔...
 ".venv\Scripts\python.exe" build_static_report.py
 if %ERRORLEVEL% EQU 0 (
     echo.

@@ -458,7 +458,7 @@ def build_price_signal_chart(result: BacktestResult) -> go.Figure:
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.title("⚙️ 模型與回測設定")
-    st.caption("標的：富邦台50 (006208.TW)｜因子：TSM、^SOX、台指期夜盤")
+    st.caption("標的：富邦台50 (006208.TW)｜美股因子：TSM、^SOX")
 
     horizon: int = st.radio(
         "1. 選擇預測天數",
@@ -501,7 +501,7 @@ with st.sidebar:
     cost_rate = cost_pct / 100.0
 
     st.divider()
-    if st.button("🔄 重新抓取最新市場與夜盤資料", width="stretch"):
+    if st.button("🔄 重新抓取最新 Yahoo Finance 資料", width="stretch"):
         load_market_dataset.clear()
         st.rerun()
     export_html_clicked = st.button("📦 更新獨立網頁 (index.html)", width="stretch")
@@ -512,12 +512,12 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 st.title("📈 006208 漲跌預測與回測分析")
 st.markdown(
-    "整合 **006208.TW（富邦台50）** 過去 5 年還原權息日線技術指標、前一日美股 **台積電 ADR (TSM)**、"
-    "**費城半導體 (^SOX)** 與 **台股夜盤大盤（台指期夜盤 TX）** 漲跌幅，採用**嚴格時間序列 80% 訓練 / 20% 測試切分**進行漲跌預測與策略回測。"
+    "整合 **006208.TW（富邦台50）** 過去 5 年還原權息日線技術指標與前一日美股 **台積電 ADR (TSM)**、"
+    "**費城半導體 (^SOX)** 漲跌幅，採用**嚴格時間序列 80% 訓練 / 20% 測試切分**進行漲跌預測與策略回測。"
 )
 
 try:
-    with st.spinner("正在抓取 006208.TW、TSM、^SOX 與台指期夜盤過去 5 年日線資料並計算指標..."):
+    with st.spinner("正在從 Yahoo Finance 抓取 006208.TW、TSM、^SOX 過去 5 年日線資料並計算指標..."):
         dataset = load_market_dataset()
         result = run_prediction_and_backtest(
             dataset=dataset,
@@ -546,11 +546,10 @@ with st.sidebar:
     st.markdown(
         f"""
         - **資料來源區間**：`{dataset.raw_start_date:%Y-%m-%d}` ~ `{dataset.raw_end_date:%Y-%m-%d}`
-        - **夜盤資料來源**：{dataset.tx_night_source}
         - **訓練集 (前 80%)**：`{result.train_start:%Y-%m-%d}` ~ `{result.train_end:%Y-%m-%d}`（{result.train_samples} 筆）
         - **測試集 (後 20%)**：`{result.test_start:%Y-%m-%d}` ~ `{result.test_end:%Y-%m-%d}`（{result.test_samples} 筆）
         - **最新台股資料日**：`{result.latest_date:%Y-%m-%d}`
-        - **對齊美股 / 夜盤日**：`{result.latest_us_date:%Y-%m-%d}` / `{dataset.latest_tx_night_aligned_date:%Y-%m-%d}`
+        - **對齊美股交易日**：`{result.latest_us_date:%Y-%m-%d}`
         """
     )
     if result.embargo_samples > 0:
@@ -591,7 +590,7 @@ with col1:
             <div class="kpi-value {val_cls}">{direction_text}</div>
             <div class="kpi-sub">
                 基準日：<b>{result.latest_date:%Y-%m-%d}</b>（收盤 {result.latest_close:.2f}）<br>
-                對齊美股 <b>{result.latest_us_date:%Y-%m-%d}</b>｜夜盤 <b>{dataset.latest_tx_night_aligned_date:%Y-%m-%d}</b>
+                對齊前一日美股：<b>{result.latest_us_date:%Y-%m-%d}</b>
             </div>
         </div>
         """,
@@ -646,37 +645,6 @@ with col4:
         """,
         unsafe_allow_html=True,
     )
-
-# 台股夜盤大盤最新收盤行情參考列
-night_snap = dataset.latest_tx_night_snapshot
-night_color = "#dc2626" if night_snap.ret >= 0 else "#16a34a"
-night_arrow = "▲" if night_snap.ret >= 0 else "▼"
-aligned_night_ret = float(result.latest_features["TX_Night_Ret"]) * 100.0
-aligned_night_color = "#dc2626" if aligned_night_ret >= 0 else "#16a34a"
-is_newer_night = night_snap.business_date > dataset.latest_tx_night_aligned_date
-
-newer_note = (
-    f"（最新一期夜盤歸屬營業日 {night_snap.business_date:%Y-%m-%d} 較目前 006208 最新日線更新，同步呈現供次日開盤前參考；模型特徵輸入維持嚴格對齊 {dataset.latest_tx_night_aligned_date:%Y-%m-%d} 夜盤 {aligned_night_ret:+.2f}% 以避免未來函數。）"
-    if is_newer_night
-    else f"（已直接作為模型最新一期輸入特徵，對應台股基準日 {result.latest_date:%Y-%m-%d} 收盤前 05:00 結束之夜盤。）"
-)
-
-st.markdown(
-    f"""
-    <div class="night-banner">
-        <div class="night-banner-title">
-            🌙 台股夜盤大盤參考｜{night_snap.source}（合約 {night_snap.contract_date}｜歸屬營業日 {night_snap.business_date:%Y-%m-%d}）
-        </div>
-        <div class="night-banner-metrics" style="color: {night_color};">
-            夜盤收盤 {night_snap.close:,.0f}｜{night_arrow} {night_snap.spread:+,.0f} 點 ({night_snap.ret * 100:+.2f}%)
-        </div>
-        <div class="night-banner-note">
-            模型對齊基準夜盤（{dataset.latest_tx_night_aligned_date:%Y-%m-%d}）：<b style="color: {aligned_night_color};">{aligned_night_ret:+.2f}%</b> {newer_note}
-        </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
 
 st.write("")
 
@@ -748,7 +716,7 @@ st.write("")
 # ---------------------------------------------------------------------------
 tab1, tab2, tab3 = st.tabs(
     [
-        "🔍 最新技術指標、美股與夜盤特徵快照",
+        "🔍 最新技術指標與美股特徵快照",
         "🎯 模型分類評估與混淆矩陣",
         "📉 股價進出點、回撤走勢與回測明細",
     ]
@@ -757,7 +725,7 @@ tab1, tab2, tab3 = st.tabs(
 with tab1:
     st.markdown(
         f"以下為 **{result.latest_date:%Y-%m-%d}** 收盤後輸入至模型的完整特徵數值"
-        f"（美股因子對齊 **{result.latest_us_date:%Y-%m-%d}** 收盤；台指期夜盤對齊歸屬營業日 **{dataset.latest_tx_night_aligned_date:%Y-%m-%d}** 05:00 收盤）："
+        f"（美股因子對齊 **{result.latest_us_date:%Y-%m-%d}** 美股收盤）："
     )
     lf = result.latest_features
 
@@ -825,7 +793,6 @@ with tab3:
             "當日漲跌幅(%)": (result.oos_df["Ret_1D"] * 100).round(2).to_numpy(),
             "前一日TSM(%)": (result.oos_df["TSM_Prev_Ret"] * 100).round(2).to_numpy(),
             "前一日^SOX(%)": (result.oos_df["SOX_Prev_Ret"] * 100).round(2).to_numpy(),
-            "台指期夜盤(%)": (result.oos_df["TX_Night_Ret"] * 100).round(2).to_numpy(),
             "RSI14": result.oos_df["RSI_14"].round(2).to_numpy(),
             "收盤預測上漲機率(%)": (result.oos_df["Prob_Up"] * 100).round(1).to_numpy(),
             "收盤預測訊號": np.where(result.oos_df["Signal"] == 1, "看漲", "觀望"),

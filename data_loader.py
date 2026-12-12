@@ -1,6 +1,5 @@
 """
-006208.TW、美股關聯標的 (TSM, ^SOX) 與台股夜盤大盤 (TAIFEX 台指期夜盤 TX)
-資料抓取與技術指標特徵工程模組。
+006208.TW 與美股關聯標的 (TSM, ^SOX) 資料抓取與技術指標特徵工程模組。
 """
 
 from __future__ import annotations
@@ -12,15 +11,12 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-import requests
 import yfinance as yf
 
 
 TICKER_ETF = "006208.TW"
 TICKER_TSM = "TSM"
 TICKER_SOX = "^SOX"
-TICKER_EWT_FALLBACK = "EWT"  # 若期貨夜盤 API 暫時無法連線時之備援代理（iShares MSCI Taiwan ETF）
-FINMIND_API_URL = "https://api.finmindtrade.com/api/v4/data"
 
 FEATURE_LABELS: Dict[str, str] = {
     "MA5_Bias": "5日均線乖離率 (MA5 Bias)",
@@ -34,22 +30,9 @@ FEATURE_LABELS: Dict[str, str] = {
     "Ret_1D": "006208 當日漲跌幅",
     "TSM_Prev_Ret": "前一日台積電 ADR (TSM) 漲跌幅",
     "SOX_Prev_Ret": "前一日費城半導體 (^SOX) 漲跌幅",
-    "TX_Night_Ret": "台股夜盤大盤漲跌幅 (台指期夜盤)",
 }
 
 FEATURE_COLUMNS: List[str] = list(FEATURE_LABELS.keys())
-
-
-@dataclass
-class NightSessionSnapshot:
-    """最新一期台股夜盤大盤收盤快照（含最新盤後行情，供盤前參考）。"""
-
-    source: str
-    business_date: pd.Timestamp
-    close: float
-    spread: float
-    ret: float
-    contract_date: str
 
 
 @dataclass
@@ -60,9 +43,6 @@ class MarketDataset:
     feature_cols: List[str]
     latest_tw_date: pd.Timestamp
     latest_us_date: pd.Timestamp
-    latest_tx_night_aligned_date: pd.Timestamp
-    latest_tx_night_snapshot: NightSessionSnapshot
-    tx_night_source: str
     raw_start_date: pd.Timestamp
     raw_end_date: pd.Timestamp
 
@@ -83,7 +63,6 @@ def _normalize_ohlcv(raw: pd.DataFrame, ticker: str) -> pd.DataFrame:
         else:
             df.columns = df.columns.get_level_values(0)
 
-    # 移除重複欄位名稱
     df = df.loc[:, ~df.columns.duplicated()]
 
     required = ["Open", "High", "Low", "Close", "Volume"]
@@ -98,7 +77,6 @@ def _normalize_ohlcv(raw: pd.DataFrame, ticker: str) -> pd.DataFrame:
     df.index = idx.normalize().astype("datetime64[ns]")
     df.index.name = "Date"
 
-    # 移除重複日期並依時間遞增排序
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df = df.dropna(subset=["Close"])
     return df
@@ -162,7 +140,6 @@ def download_ticker_history(
             last_error = ValueError(f"Yahoo Finance 回傳空的 {ticker} 資料。")
         except Exception as exc:
             last_error = exc
-            # 若自訂 session 失敗，重試時改回預設或重建 session
             active_session = _build_yf_session() if attempt == 1 else None
 
         if attempt < max_retries:
@@ -171,107 +148,6 @@ def download_ticker_history(
     raise ValueError(
         f"無法從 Yahoo Finance 取得 {ticker} 的歷史資料（已重試 {max_retries} 次）：{last_error}"
     )
-
-
-def download_taifex_night_session(
-    start_date: pd.Timestamp,
-    session=None,
-    period: str = "5y",
-) -> Tuple[pd.DataFrame, str, bool]:
-    """
-    抓取台股夜盤大盤（期交所台指期貨 TX 盤後交易時段 after_market）過去 5 年日線資料。
-
-    回傳值：(tx_night_df, source_name, allow_exact_match)
-    - 優先使用 FinMind 公開資料集 TaiwanFuturesDaily (data_id=TX, trading_session=after_market)：
-      期交所規定盤後交易（T-1 15:00 ～ T 05:00）歸屬次一營業日 T，
-      於台股 T 日 13:30 收盤前已完整收盤，因此對齊台股 T 日時 allow_exact_match=True 絕無未來函數。
-    - 若 FinMind 暫時無法連線，自動降級改以 Yahoo Finance 的 EWT（美股時段交易之台灣大盤 ETF）
-      作為夜盤代理指標（allow_exact_match=False，嚴格取美股日期 < 台股日期）。
-    """
-    query_start = (start_date - pd.Timedelta(days=14)).strftime("%Y-%m-%d")
-
-    try:
-        resp = requests.get(
-            FINMIND_API_URL,
-            params={
-                "dataset": "TaiwanFuturesDaily",
-                "data_id": "TX",
-                "start_date": query_start,
-            },
-            timeout=25,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        rows = payload.get("data", [])
-        if payload.get("msg") == "success" and rows:
-            raw_fut = pd.DataFrame(rows)
-            # 僅取單月合約（排除跨月價差合約 '/'）與盤後夜盤時段
-            mask_single = ~raw_fut["contract_date"].astype(str).str.contains("/", na=False)
-            am = raw_fut[mask_single & (raw_fut["trading_session"] == "after_market")].copy()
-
-            for col in ["open", "close", "spread", "spread_per", "volume"]:
-                am[col] = pd.to_numeric(am[col], errors="coerce")
-
-            am = am[(am["close"] > 0) & (am["open"] > 0)].copy()
-            am["volume"] = am["volume"].fillna(0.0)
-
-            # 每日取成交量最大之近月主力合約
-            front = (
-                am.sort_values(["date", "volume"], ascending=[True, False])
-                .groupby("date", as_index=False)
-                .first()
-            )
-
-            front["TX_Night_Date"] = pd.to_datetime(front["date"]).dt.normalize().astype("datetime64[ns]")
-            # 優先採用期交所官方漲跌幅 (spread_per / 100)，若缺值則以夜盤開收漲跌幅補齊
-            oc_ret = (front["close"] - front["open"]) / front["open"]
-            front["TX_Night_Ret"] = np.where(
-                front["spread_per"].notna(),
-                front["spread_per"] / 100.0,
-                oc_ret,
-            )
-            front["TX_Night_Close"] = front["close"]
-            front["TX_Night_Spread"] = front["spread"].fillna(front["close"] - front["open"])
-            front["TX_Night_Contract"] = front["contract_date"].astype(str)
-
-            tx_df = (
-                front[
-                    [
-                        "TX_Night_Date",
-                        "TX_Night_Close",
-                        "TX_Night_Spread",
-                        "TX_Night_Ret",
-                        "TX_Night_Contract",
-                    ]
-                ]
-                .dropna(subset=["TX_Night_Ret"])
-                .sort_values("TX_Night_Date")
-                .reset_index(drop=True)
-            )
-            if len(tx_df) >= 120:
-                return tx_df, "期交所台指期夜盤 TX (FinMind)", True
-    except Exception:
-        pass
-
-    # 備援：以美股盤中交易之 iShares MSCI Taiwan ETF (EWT) 作為台灣夜間大盤代理
-    ewt_df = download_ticker_history(TICKER_EWT_FALLBACK, period=period, session=session)
-    ewt_ret = ewt_df["Close"] / ewt_df["Close"].shift(1) - 1.0
-    ewt_spread = ewt_df["Close"] - ewt_df["Close"].shift(1)
-    fallback_df = (
-        pd.DataFrame(
-            {
-                "TX_Night_Date": ewt_df.index,
-                "TX_Night_Close": ewt_df["Close"].values,
-                "TX_Night_Spread": ewt_spread.values,
-                "TX_Night_Ret": ewt_ret.values,
-                "TX_Night_Contract": TICKER_EWT_FALLBACK,
-            }
-        )
-        .dropna(subset=["TX_Night_Ret"])
-        .sort_values("TX_Night_Date")
-        .reset_index(drop=True)
-    )
-    return fallback_df, "MSCI 台灣夜盤代理 EWT (備援)", False
 
 
 def compute_rsi(close: pd.Series, window: int = 14) -> pd.Series:
@@ -286,7 +162,6 @@ def compute_rsi(close: pd.Series, window: int = 14) -> pd.Series:
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
 
-    # 處理極端連漲（avg_loss == 0）或無波動（gain 與 loss 皆為 0）的情況
     both_zero = (avg_gain == 0.0) & (avg_loss == 0.0)
     only_gain = (avg_gain > 0.0) & (avg_loss == 0.0)
     rsi = rsi.mask(both_zero, 50.0)
@@ -311,15 +186,14 @@ def compute_macd(
 
 def fetch_and_build_features(period: str = "5y") -> MarketDataset:
     """
-    抓取 006208.TW、TSM、^SOX 與台指期夜盤 (TX after_market) 過去 5 年日線資料，
-    建立技術指標、美股與台股夜盤特徵。
+    抓取 006208.TW、TSM、^SOX 過去 5 年日線資料並建立技術指標與美股特徵。
 
     時間對齊原則（嚴格避免未來函數 / Look-ahead Bias）：
-    1. 美股 TSM / ^SOX：台股 T 日 13:30 收盤時，美股 T-1 交易日已於當日清晨收盤，
-       而美股 T 日尚未開盤 -> merge_asof(..., allow_exact_matches=False)。
-    2. 台指期夜盤 TX (after_market)：期交所規定 T-1 15:00 ～ T 05:00 之夜盤歸屬營業日 T，
-       於台股 T 日 13:30 收盤前 8.5 小時已結束 -> merge_asof(..., allow_exact_matches=True)。
-       兩者對應同一段「台股開盤前之隔夜行情」，完全無未來函數。
+    - 台股在台北時間 T 日 13:30 收盤時，美股 T-1 交易日已於當日清晨收盤，
+      而美股 T 日尚未開盤。
+    - 因此透過 merge_asof(direction="backward", allow_exact_matches=False)，
+      將台股每個交易日 T 對齊至「嚴格早於 T 日」的最近一個美股收盤交易日漲跌幅，
+      同時自動處理週末與台美休市日差異。
     """
     session = _build_yf_session()
     etf_df = download_ticker_history(TICKER_ETF, period=period, session=session)
@@ -329,27 +203,10 @@ def fetch_and_build_features(period: str = "5y") -> MarketDataset:
     raw_start_date = etf_df.index.min()
     raw_end_date = etf_df.index.max()
 
-    tx_night_df, tx_night_source, tx_allow_exact = download_taifex_night_session(
-        start_date=raw_start_date,
-        session=session,
-        period=period,
-    )
-
-    latest_tx_row = tx_night_df.iloc[-1]
-    latest_tx_snapshot = NightSessionSnapshot(
-        source=tx_night_source,
-        business_date=pd.Timestamp(latest_tx_row["TX_Night_Date"]),
-        close=float(latest_tx_row["TX_Night_Close"]),
-        spread=float(latest_tx_row["TX_Night_Spread"]),
-        ret=float(latest_tx_row["TX_Night_Ret"]),
-        contract_date=str(latest_tx_row["TX_Night_Contract"]),
-    )
-
     # 1. 計算 006208 技術指標
     df = etf_df.copy()
     close = df["Close"]
-    # 若 Yahoo Finance 偶發單日成交量為 0，向前沿用前一日成交量（無未來函數），
-    # 避免 20 日均量視窗連鎖造成連續 20 筆有效交易日被過濾。
+    # 若 Yahoo Finance 偶發單日成交量為 0，向前沿用前一日成交量（無未來函數）
     volume = df["Volume"].replace(0.0, np.nan).ffill()
 
     df["MA5"] = close.rolling(window=5).mean()
@@ -413,21 +270,10 @@ def fetch_and_build_features(period: str = "5y") -> MarketDataset:
         direction="backward",
         allow_exact_matches=False,
     )
-    # 3. 對齊台股夜盤大盤漲跌幅（期交所歸屬 T 日之夜盤於 T 日 05:00 收盤，嚴格早於台股 T 日 13:30 收盤）
-    aligned = pd.merge_asof(
-        aligned.sort_values("Date"),
-        tx_night_df.sort_values("TX_Night_Date"),
-        left_on="Date",
-        right_on="TX_Night_Date",
-        direction="backward",
-        allow_exact_matches=tx_allow_exact,
-    )
 
     aligned = aligned.set_index("Date").sort_index()
-
-    # 移除前期均線/指標尚未形成的缺值列
     aligned = aligned.dropna(
-        subset=FEATURE_COLUMNS + ["US_Date_TSM", "US_Date_SOX", "TX_Night_Date"]
+        subset=FEATURE_COLUMNS + ["US_Date_TSM", "US_Date_SOX"]
     ).copy()
     aligned["US_Aligned_Date"] = aligned["US_Date_TSM"].where(
         aligned["US_Date_TSM"] >= aligned["US_Date_SOX"],
@@ -441,16 +287,12 @@ def fetch_and_build_features(period: str = "5y") -> MarketDataset:
 
     latest_tw_date = aligned.index.max()
     latest_us_date = pd.Timestamp(aligned.loc[latest_tw_date, "US_Aligned_Date"])
-    latest_tx_aligned_date = pd.Timestamp(aligned.loc[latest_tw_date, "TX_Night_Date"])
 
     return MarketDataset(
         df=aligned,
         feature_cols=FEATURE_COLUMNS,
         latest_tw_date=latest_tw_date,
         latest_us_date=latest_us_date,
-        latest_tx_night_aligned_date=latest_tx_aligned_date,
-        latest_tx_night_snapshot=latest_tx_snapshot,
-        tx_night_source=tx_night_source,
         raw_start_date=raw_start_date,
         raw_end_date=raw_end_date,
     )

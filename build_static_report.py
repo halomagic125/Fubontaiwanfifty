@@ -169,7 +169,6 @@ def _update_daily_archive(
         "ret_1d": round(float(latest_row["Ret_1D"]), 5),
         "tsm_ret": round(float(latest_row["TSM_Prev_Ret"]), 5),
         "sox_ret": round(float(latest_row["SOX_Prev_Ret"]), 5),
-        "tx_night_ret": round(float(latest_row["TX_Night_Ret"]), 5),
         "rsi14": round(float(latest_row["RSI_14"]), 2),
         "h1": _horizon_entry(1),
         "h5": _horizon_entry(5),
@@ -226,7 +225,6 @@ def _update_daily_archive(
         "當日漲跌(%)",
         "前日TSM(%)",
         "前日^SOX(%)",
-        "台指期夜盤(%)",
         "RSI14",
         "隔日綜合方向",
         "隔日隨機森林機率(%)",
@@ -270,7 +268,6 @@ def _update_daily_archive(
                     _fmt_pct_cell(rec.get("ret_1d")),
                     _fmt_pct_cell(rec.get("tsm_ret")),
                     _fmt_pct_cell(rec.get("sox_ret")),
-                    _fmt_pct_cell(rec.get("tx_night_ret")),
                     f"{rec.get('rsi14', 0):.2f}",
                     h1["consensus"],
                     f"{h1['rf_prob_up'] * 100:.1f}",
@@ -295,7 +292,6 @@ def _update_daily_archive(
 
 def build_payload(dataset: MarketDataset) -> Dict[str, Any]:
     """預先運算全部 6 組（預測天數 × 模型）的訓練、測試、樣本外資料與每日自動存檔紀錄。"""
-    snap = dataset.latest_tx_night_snapshot
     latest_row = dataset.df.iloc[-1]
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -361,7 +357,6 @@ def build_payload(dataset: MarketDataset) -> Dict[str, Any]:
                     "ret_1d": _round_list(oos["Ret_1D"].to_numpy(), 5),
                     "tsm_ret": _round_list(oos["TSM_Prev_Ret"].to_numpy(), 5),
                     "sox_ret": _round_list(oos["SOX_Prev_Ret"].to_numpy(), 5),
-                    "tx_night_ret": _round_list(oos["TX_Night_Ret"].to_numpy(), 5),
                     "rsi14": _round_list(oos["RSI_14"].to_numpy(), 2),
                     "prob_up": _round_list(oos["Prob_Up"].to_numpy(), 5),
                 },
@@ -377,17 +372,7 @@ def build_payload(dataset: MarketDataset) -> Dict[str, Any]:
             "total_rows": int(len(dataset.df)),
             "latest_tw_date": dataset.latest_tw_date.strftime("%Y-%m-%d"),
             "latest_us_date": dataset.latest_us_date.strftime("%Y-%m-%d"),
-            "latest_tx_night_aligned_date": dataset.latest_tx_night_aligned_date.strftime("%Y-%m-%d"),
             "latest_close": round(float(latest_row["Close"]), 2),
-            "tx_night_source": dataset.tx_night_source,
-            "night_snapshot": {
-                "source": snap.source,
-                "business_date": snap.business_date.strftime("%Y-%m-%d"),
-                "contract_date": snap.contract_date,
-                "close": round(float(snap.close), 2),
-                "spread": round(float(snap.spread), 2),
-                "ret": round(float(snap.ret), 6),
-            },
             "feature_order": list(dataset.feature_cols),
             "feature_labels": FEATURE_LABELS,
             "latest_features": {
@@ -917,7 +902,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- 左側控制側邊欄 -->
     <aside class="sidebar">
       <h2>⚙️ 模型與回測設定</h2>
-      <div class="sub">富邦台50 (006208.TW)｜TSM、^SOX、台指期夜盤</div>
+      <div class="sub">富邦台50 (006208.TW)｜美股因子：TSM、^SOX</div>
 
       <div class="control-group">
         <span class="control-label">1. 選擇預測天數</span>
@@ -970,14 +955,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div>
             <h1>📈 006208 漲跌預測與回測分析</h1>
             <p class="header-desc">
-              整合 <b>006208.TW（富邦台50）</b> 過去 5 年還原權息技術指標、前一日美股 <b>台積電 ADR (TSM)</b>、<b>費城半導體 (^SOX)</b> 與 <b>台股夜盤大盤（台指期夜盤 TX）</b>，採嚴格時間順序 80% 訓練 / 20% 測試回測。
+              整合 <b>006208.TW（富邦台50）</b> 過去 5 年還原權息技術指標與前一日美股 <b>台積電 ADR (TSM)</b>、<b>費城半導體 (^SOX)</b> 漲跌幅，採嚴格時間順序 80% 訓練 / 20% 測試回測。
             </p>
           </div>
           <div class="badge-stamp" id="generated-badge">資料更新：--</div>
         </div>
 
         <section class="kpi-grid" id="kpi-grid"></section>
-        <section class="night-banner" id="night-banner"></section>
 
         <section class="charts-grid">
           <div class="panel">
@@ -1012,7 +996,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <section class="panel">
           <div class="tabs-bar">
-            <button class="tab-btn active" data-tab="tab-features">🔍 最新技術指標、美股與夜盤特徵快照</button>
+            <button class="tab-btn active" data-tab="tab-features">🔍 最新技術指標與美股特徵快照</button>
             <button class="tab-btn" data-tab="tab-eval">🎯 模型分類評估與混淆矩陣</button>
             <button class="tab-btn" data-tab="tab-detail">📉 股價進出點、回撤走勢與回測明細</button>
           </div>
@@ -1069,7 +1053,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <th>當日漲跌(%)</th>
                     <th>前日 TSM(%)</th>
                     <th>前日 ^SOX(%)</th>
-                    <th>台指期夜盤(%)</th>
                     <th>RSI 14</th>
                     <th>上漲機率(%)</th>
                     <th>收盤訊號</th>
@@ -1105,7 +1088,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <tr>
                 <th>基準交易日</th>
                 <th>006208 收盤</th>
-                <th>夜盤 TX(%)</th>
+                <th>前日 TSM(%)</th>
                 <th>隔日預測 (RF / LR)</th>
                 <th>隔日實際驗證</th>
                 <th>5 日預測 (RF / LR)</th>
@@ -1189,7 +1172,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
               <div class="form-field full">
                 <label for="pred-content">4. 詳細分析內容（支援多行文字）</label>
-                <textarea id="pred-content" class="textarea" required maxlength="3000" placeholder="輸入技術面、美股費半/TSM、台指期夜盤觀察或操作策略重點..."></textarea>
+                <textarea id="pred-content" class="textarea" required maxlength="3000" placeholder="輸入技術面、美股費半/TSM 觀察或操作策略重點..."></textarea>
               </div>
             </div>
             <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
@@ -1272,7 +1255,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 </div>
                 <div class="form-field full">
                   <label for="comment-content">留言內容</label>
-                  <textarea id="comment-content" class="textarea" style="min-height:86px;" maxlength="1000" required placeholder="分享你對 006208、台積電 ADR、費半或台指期夜盤的看法..."></textarea>
+                  <textarea id="comment-content" class="textarea" style="min-height:86px;" maxlength="1000" required placeholder="分享你對 006208、台積電 ADR 或費城半導體的看法..."></textarea>
                 </div>
               </div>
               <button type="submit" class="btn btn-primary" id="btn-submit-comment">🚀 送出留言</button>
@@ -1286,7 +1269,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </section>
 
       <div class="disclaimer">
-        ⚠️ 免責聲明：本工具係基於公開歷史市場資料（Yahoo Finance 與 FinMind 期交所台指期夜盤資料）與機器學習演算法製作之量化研究與教學示範網頁，歷史回測績效與站長觀點均不代表未來投資表現，亦不構成任何買賣建議。
+        ⚠️ 免責聲明：本工具係基於公開歷史市場資料（Yahoo Finance）與機器學習演算法製作之量化研究與教學示範網頁，歷史回測績效與站長觀點均不代表未來投資表現，亦不構成任何買賣建議。
       </div>
     </main>
   </div>
@@ -1433,7 +1416,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <tr>
             <td><b>${r.base_date}</b></td>
             <td>${Number(r.close).toFixed(2)}</td>
-            <td class="${r.tx_night_ret >= 0 ? "text-up" : "text-down"}"><b>${fmtPct(r.tx_night_ret)}</b></td>
+            <td class="${r.tsm_ret >= 0 ? "text-up" : "text-down"}"><b>${fmtPct(r.tsm_ret)}</b></td>
             <td>${dirTag(r.h1.consensus)} (${(r.h1.rf_prob_up * 100).toFixed(0)}% / ${(r.h1.lr_prob_up * 100).toFixed(0)}%)</td>
             <td>${hitCell(r.h1)}</td>
             <td>${dirTag(r.h5.consensus)} (${(r.h5.rf_prob_up * 100).toFixed(0)}% / ${(r.h5.lr_prob_up * 100).toFixed(0)}%)</td>
@@ -1454,11 +1437,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         document.getElementById("sidebar-meta").innerHTML = `
           <div><b>資料區間：</b><code>${meta.raw_start_date}</code> ~ <code>${meta.raw_end_date}</code></div>
-          <div><b>夜盤來源：</b>${meta.tx_night_source}</div>
           <div><b>訓練集 (前 80%)：</b><code>${m.train_start}</code> ~ <code>${m.train_end}</code>（${m.train_samples} 筆）</div>
           <div><b>測試集 (後 20%)：</b><code>${m.test_start}</code> ~ <code>${m.test_end}</code>（${m.test_samples} 筆）</div>
           <div><b>最新台股日：</b><code>${meta.latest_tw_date}</code>（收盤 ${meta.latest_close.toFixed(2)}）</div>
-          <div><b>對齊美股 / 夜盤：</b><code>${meta.latest_us_date}</code> / <code>${meta.latest_tx_night_aligned_date}</code></div>
+          <div><b>對齊美股日：</b><code>${meta.latest_us_date}</code></div>
           ${m.embargo_samples > 0 ? `<div class="hint" style="margin-top:6px;">註：多日預測已自動於訓練集尾端保留 ${m.embargo_samples} 筆隔離區（Embargo），避免跨期資料洩漏。</div>` : ""}
         `;
 
@@ -1477,7 +1459,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="kpi-value ${isUp ? "text-up" : "text-down"}">${dirText}</div>
             <div class="kpi-sub">
               基準日：<b>${meta.latest_tw_date}</b>（收盤 ${meta.latest_close.toFixed(2)}）<br>
-              對齊美股 <b>${meta.latest_us_date}</b>｜夜盤 <b>${meta.latest_tx_night_aligned_date}</b>
+              對齊前一日美股：<b>${meta.latest_us_date}</b>
             </div>
           </div>
           <div class="kpi-card ${isUp ? "up" : "down"}">
@@ -1508,24 +1490,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         `;
 
-        const snap = meta.night_snapshot;
-        const nightUp = snap.ret >= 0;
-        const alignedNight = meta.latest_features["TX_Night_Ret"] * 100;
-        const isNewer = snap.business_date > meta.latest_tx_night_aligned_date;
-        const newerNote = isNewer
-          ? `（最新一期夜盤歸屬營業日 ${snap.business_date} 較 006208 最新日線更新，同步呈現供次日開盤前參考；模型特徵輸入維持嚴格對齊 ${meta.latest_tx_night_aligned_date} 夜盤 ${alignedNight >= 0 ? "+" : ""}${alignedNight.toFixed(2)}% 以避免未來函數。）`
-          : `（已直接作為模型最新一期輸入特徵，對應台股基準日 ${meta.latest_tw_date} 收盤前 05:00 結束之夜盤。）`;
-
-        document.getElementById("night-banner").innerHTML = `
-          <div class="night-title">🌙 台股夜盤大盤參考｜${snap.source}（合約 ${snap.contract_date}｜歸屬營業日 ${snap.business_date}）</div>
-          <div class="night-metrics ${nightUp ? "text-up" : "text-down"}">
-            夜盤收盤 ${snap.close.toLocaleString("zh-TW", { maximumFractionDigits: 0 })}｜${nightUp ? "▲" : "▼"} ${snap.spread >= 0 ? "+" : ""}${snap.spread.toLocaleString("zh-TW", { maximumFractionDigits: 0 })} 點 (${fmtPct(snap.ret)})
-          </div>
-          <div class="night-note">
-            模型對齊基準夜盤（${meta.latest_tx_night_aligned_date}）：<b class="${alignedNight >= 0 ? "text-up" : "text-down"}">${alignedNight >= 0 ? "+" : ""}${alignedNight.toFixed(2)}%</b> ${newerNote}
-          </div>
-        `;
-
         const top3 = m.feature_importance.slice(0, 3).map((r) => r.label).join("、");
         document.getElementById("top3-note").innerHTML = `目前影響力前三名指標：<b>${top3}</b>`;
 
@@ -1544,7 +1508,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         ].map((r) => `<tr><td><b>${r[0]}</b></td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join("");
 
         document.getElementById("snapshot-note").innerHTML =
-          `以下為 <b>${meta.latest_tw_date}</b> 收盤後輸入至模型的完整特徵數值（美股對齊 <b>${meta.latest_us_date}</b>；台指期夜盤對齊歸屬營業日 <b>${meta.latest_tx_night_aligned_date}</b>）：`;
+          `以下為 <b>${meta.latest_tw_date}</b> 收盤後輸入至模型的完整特徵數值（美股因子對齊 <b>${meta.latest_us_date}</b> 收盤）：`;
         const impMap = {};
         for (const r of m.feature_importance) impMap[r.feature] = r.importance_pct;
         document.getElementById("snapshot-tbody").innerHTML = meta.feature_order.map((col) => {
@@ -1573,7 +1537,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             ret1d: (oos.ret_1d[i] * 100).toFixed(2),
             tsm: (oos.tsm_ret[i] * 100).toFixed(2),
             sox: (oos.sox_ret[i] * 100).toFixed(2),
-            txNight: (oos.tx_night_ret[i] * 100).toFixed(2),
             rsi14: oos.rsi14[i].toFixed(2),
             prob: (oos.prob_up[i] * 100).toFixed(1),
             sig: bt.signal[i] === 1 ? "看漲" : "觀望",
@@ -1584,7 +1547,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           latestExportRows.push(row);
           detailHtml.push(`<tr>
             <td>${row.date}</td><td>${row.close}</td><td>${row.ret1d}%</td>
-            <td>${row.tsm}%</td><td>${row.sox}%</td><td>${row.txNight}%</td>
+            <td>${row.tsm}%</td><td>${row.sox}%</td>
             <td>${row.rsi14}</td><td>${row.prob}%</td><td>${row.sig}</td>
             <td>${row.pos}</td><td><b>${row.sCum}%</b></td><td>${row.bCum}%</td>
           </tr>`);
@@ -1798,10 +1761,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
 
         document.getElementById("btn-csv").addEventListener("click", () => {
-          const header = ["交易日期","006208還原收盤價","當日漲跌幅(%)","前一日TSM(%)","前一日^SOX(%)","台指期夜盤(%)","RSI14","收盤預測上漲機率(%)","收盤預測訊號","當日持倉狀態","策略累積報酬(%)","買進持有累積報酬(%)"];
+          const header = ["交易日期","006208還原收盤價","當日漲跌幅(%)","前一日TSM(%)","前一日^SOX(%)","RSI14","收盤預測上漲機率(%)","收盤預測訊號","當日持倉狀態","策略累積報酬(%)","買進持有累積報酬(%)"];
           const lines = [header.join(",")];
           for (const r of latestExportRows) {
-            lines.push([r.date,r.close,r.ret1d,r.tsm,r.sox,r.txNight,r.rsi14,r.prob,r.sig,r.pos,r.sCum,r.bCum].join(","));
+            lines.push([r.date,r.close,r.ret1d,r.tsm,r.sox,r.rsi14,r.prob,r.sig,r.pos,r.sCum,r.bCum].join(","));
           }
           const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
           const url = URL.createObjectURL(blob);
@@ -1814,13 +1777,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         document.getElementById("btn-download-archive-csv").addEventListener("click", () => {
           const archive = DATA.daily_archive || [];
-          const header = ["基準日期","006208收盤價","台指期夜盤(%)","隔日方向","隔日RF機率(%)","隔日LR機率(%)","隔日實際漲跌(%)","隔日命中","5日方向","5日RF機率(%)","5日LR機率(%)","5日實際漲跌(%)","5日命中","20日方向","20日RF機率(%)","20日LR機率(%)","20日實際漲跌(%)","20日命中"];
+          const header = ["基準日期","006208收盤價","前日TSM(%)","隔日方向","隔日RF機率(%)","隔日LR機率(%)","隔日實際漲跌(%)","隔日命中","5日方向","5日RF機率(%)","5日LR機率(%)","5日實際漲跌(%)","5日命中","20日方向","20日RF機率(%)","20日LR機率(%)","20日實際漲跌(%)","20日命中"];
           const lines = [header.join(",")];
           const hitText = (v) => (v === true ? "命中" : v === false ? "未命中" : "待驗證");
           const optPct = (v) => (v === null || v === undefined ? "" : (v * 100).toFixed(2));
           for (const r of archive) {
             lines.push([
-              r.base_date, r.close.toFixed(2), (r.tx_night_ret * 100).toFixed(2),
+              r.base_date, r.close.toFixed(2), (r.tsm_ret * 100).toFixed(2),
               r.h1.consensus, (r.h1.rf_prob_up * 100).toFixed(1), (r.h1.lr_prob_up * 100).toFixed(1), optPct(r.h1.actual_return), hitText(r.h1.hit),
               r.h5.consensus, (r.h5.rf_prob_up * 100).toFixed(1), (r.h5.lr_prob_up * 100).toFixed(1), optPct(r.h5.actual_return), hitText(r.h5.hit),
               r.h20.consensus, (r.h20.rf_prob_up * 100).toFixed(1), (r.h20.lr_prob_up * 100).toFixed(1), optPct(r.h20.actual_return), hitText(r.h20.hit),
@@ -2004,7 +1967,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             `• 隨機森林預測上漲機率：${rfPct}%（${rfUp ? "看漲" : "看跌"}）`,
             `• 邏輯斯回歸預測上漲機率：${lrPct}%（${lrUp ? "看漲" : "看跌"}）`,
             `• 兩模型綜合結論：${direction}`,
-            `• 隔夜關鍵因子：TSM ${fmtSignPct(lf.TSM_Prev_Ret)}｜費半 ^SOX ${fmtSignPct(lf.SOX_Prev_Ret)}｜台指期夜盤 ${fmtSignPct(lf.TX_Night_Ret)}`,
+            `• 美股隔夜因子：TSM ${fmtSignPct(lf.TSM_Prev_Ret)}｜費半 ^SOX ${fmtSignPct(lf.SOX_Prev_Ret)}`,
             `• 技術面快照：RSI14 = ${Number(lf.RSI_14 || 0).toFixed(2)}｜MA5 乖離 ${fmtSignPct(lf.MA5_Bias)}｜MA20 乖離 ${fmtSignPct(lf.MA20_Bias)}`,
             `• 影響力前三指標：${top3}`,
           ].join("\n");
