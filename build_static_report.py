@@ -1,19 +1,22 @@
 """
 將 006208 漲跌預測與回測結果（6 組模型 × 預測天數）匯出為可獨立開啟的
-單頁互動式繁體中文網頁 `index.html`（整合 Firebase Google 一鍵登入 + Firestore 預測編輯與留言區），
-可直接上傳至 GitHub Pages 使用。
+單頁互動式繁體中文網頁 `index.html`（整合 Firebase Google 一鍵登入 + Firestore 自動存檔
++ 每日預測歷史存檔 data/prediction_history.json/.csv + 事後命中驗證），
+可直接上傳至 GitHub Pages 並搭配 GitHub Actions 每日自動更新。
 """
 
 from __future__ import annotations
 
+import csv
 from datetime import datetime
 import json
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
+import pandas as pd
 
 from data_loader import FEATURE_LABELS, MarketDataset, fetch_and_build_features
 from model_backtest import (
@@ -27,6 +30,9 @@ from model_backtest import (
 PROJECT_DIR = Path(__file__).resolve().parent
 OUTPUT_HTML = PROJECT_DIR / "index.html"
 ASSETS_DIR = PROJECT_DIR / "assets"
+DATA_DIR = PROJECT_DIR / "data"
+ARCHIVE_JSON = DATA_DIR / "prediction_history.json"
+ARCHIVE_CSV = DATA_DIR / "prediction_history.csv"
 
 DEFAULT_FIREBASE_CONFIG_BLOCK = """// =========================================================================
     // 【請在這裡貼上你自己的管理者 Gmail 與 Firebase Config 設定值】
@@ -69,7 +75,7 @@ def _copy_offline_plotly() -> bool:
     return False
 
 
-def _extract_existing_firebase_config(output_path: Path) -> str | None:
+def _extract_existing_firebase_config(output_path: Path) -> Optional[str]:
     """若 index.html 已存在且使用者已填入自己的 Firebase 設定，重產報表時自動保留。"""
     if not output_path.exists():
         return None
@@ -90,10 +96,208 @@ def _extract_existing_firebase_config(output_path: Path) -> str | None:
     return None
 
 
+def _consensus_direction(rf_prob: float, lr_prob: float, threshold: float = 0.50) -> str:
+    """綜合隨機森林與邏輯斯回歸方向：兩者同向為看漲/看跌，分歧為盤整。"""
+    rf_up = rf_prob >= threshold
+    lr_up = lr_prob >= threshold
+    if rf_up and lr_up:
+        return "看漲"
+    if (not rf_up) and (not lr_up):
+        return "看跌"
+    return "盤整"
+
+
+def _update_daily_archive(
+    dataset: MarketDataset,
+    models_payload: Dict[str, Any],
+    generated_at: str,
+) -> List[Dict[str, Any]]:
+    """
+    每日自動存檔機制：
+    1. 讀取既有的 data/prediction_history.json（若無則建立）。
+    2. 將本次最新基準交易日（latest_tw_date）的隔日 / 未來 5 天 / 未來 20 天
+       隨機森林與邏輯斯回歸預測機率、綜合方向與市場特徵快照寫入（同基準日自動覆寫不重複）。
+    3. 針對所有已存檔的歷史紀錄，若 006208.TW 已有 T+1 / T+5 / T+20 的實際收盤價，
+       自動回填實際漲跌幅與是否命中，並同步輸出 data/prediction_history.csv。
+    """
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    records_by_date: Dict[str, Dict[str, Any]] = {}
+
+    if ARCHIVE_JSON.exists():
+        try:
+            loaded = json.loads(ARCHIVE_JSON.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                for item in loaded:
+                    if isinstance(item, dict) and item.get("base_date"):
+                        records_by_date[str(item["base_date"])] = item
+        except Exception:
+            records_by_date = {}
+
+    base_date = dataset.latest_tw_date.strftime("%Y-%m-%d")
+    latest_row = dataset.df.iloc[-1]
+
+    def _horizon_entry(h: int) -> Dict[str, Any]:
+        rf = models_payload[f"{h}_random_forest"]
+        lr = models_payload[f"{h}_logistic_regression"]
+        rf_p = float(rf["next_prob_up"])
+        lr_p = float(lr["next_prob_up"])
+        avg_p = (rf_p + lr_p) / 2.0
+        consensus = _consensus_direction(rf_p, lr_p)
+        return {
+            "rf_prob_up": round(rf_p, 4),
+            "lr_prob_up": round(lr_p, 4),
+            "avg_prob_up": round(avg_p, 4),
+            "consensus": consensus,
+            "rf_acc": round(float(np.mean([
+                (1 if p >= 0.5 else 0) == a
+                for p, a in zip(rf["test_eval"]["prob_up"], rf["test_eval"]["actual"])
+            ])), 4),
+            "lr_acc": round(float(np.mean([
+                (1 if p >= 0.5 else 0) == a
+                for p, a in zip(lr["test_eval"]["prob_up"], lr["test_eval"]["actual"])
+            ])), 4),
+            "actual_date": None,
+            "actual_close": None,
+            "actual_return": None,
+            "hit": None,
+        }
+
+    records_by_date[base_date] = {
+        "base_date": base_date,
+        "saved_at": generated_at,
+        "close": round(float(latest_row["Close"]), 2),
+        "ret_1d": round(float(latest_row["Ret_1D"]), 5),
+        "tsm_ret": round(float(latest_row["TSM_Prev_Ret"]), 5),
+        "sox_ret": round(float(latest_row["SOX_Prev_Ret"]), 5),
+        "tx_night_ret": round(float(latest_row["TX_Night_Ret"]), 5),
+        "rsi14": round(float(latest_row["RSI_14"]), 2),
+        "h1": _horizon_entry(1),
+        "h5": _horizon_entry(5),
+        "h20": _horizon_entry(20),
+    }
+
+    # 自動回填歷史存檔紀錄的事後實際結果與命中率
+    etf_dates = dataset.df.index.strftime("%Y-%m-%d").tolist()
+    etf_closes = dataset.df["Close"].to_numpy(dtype=float)
+    date_to_idx = {d: idx for idx, d in enumerate(etf_dates)}
+
+    for b_date, rec in records_by_date.items():
+        idx = date_to_idx.get(b_date)
+        if idx is None:
+            continue
+        base_close = float(etf_closes[idx])
+        for h, key in ((1, "h1"), (5, "h5"), (20, "h20")):
+            h_obj = rec.get(key)
+            if not isinstance(h_obj, dict):
+                continue
+            target_idx = idx + h
+            if target_idx < len(etf_closes) and base_close > 0:
+                actual_close = float(etf_closes[target_idx])
+                actual_ret = actual_close / base_close - 1.0
+                h_obj["actual_date"] = etf_dates[target_idx]
+                h_obj["actual_close"] = round(actual_close, 2)
+                h_obj["actual_return"] = round(actual_ret, 5)
+                consensus = h_obj.get("consensus")
+                if consensus == "看漲":
+                    h_obj["hit"] = actual_ret > 0
+                elif consensus == "看跌":
+                    h_obj["hit"] = actual_ret <= 0
+                else:
+                    # 盤整（兩模型分歧）時，以平均機率 >= 50% 方向判定
+                    h_obj["hit"] = (actual_ret > 0) == (float(h_obj.get("avg_prob_up", 0.5)) >= 0.5)
+
+    # 依基準日期由新到舊排序
+    sorted_records = sorted(
+        records_by_date.values(),
+        key=lambda r: str(r.get("base_date", "")),
+        reverse=True,
+    )
+
+    ARCHIVE_JSON.write_text(
+        json.dumps(sorted_records, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    # 同步輸出 Excel 友善 UTF-8-SIG CSV
+    csv_headers = [
+        "基準日期",
+        "存檔時間",
+        "006208還原收盤價",
+        "當日漲跌(%)",
+        "前日TSM(%)",
+        "前日^SOX(%)",
+        "台指期夜盤(%)",
+        "RSI14",
+        "隔日綜合方向",
+        "隔日隨機森林機率(%)",
+        "隔日邏輯斯機率(%)",
+        "隔日實際漲跌(%)",
+        "隔日驗證",
+        "5日綜合方向",
+        "5日隨機森林機率(%)",
+        "5日邏輯斯機率(%)",
+        "5日實際漲跌(%)",
+        "5日驗證",
+        "20日綜合方向",
+        "20日隨機森林機率(%)",
+        "20日邏輯斯機率(%)",
+        "20日實際漲跌(%)",
+        "20日驗證",
+    ]
+
+    def _fmt_hit(val: Any) -> str:
+        if val is True:
+            return "命中"
+        if val is False:
+            return "未命中"
+        return "待驗證"
+
+    def _fmt_pct_cell(val: Any) -> str:
+        if val is None:
+            return ""
+        return f"{float(val) * 100:.2f}"
+
+    with ARCHIVE_CSV.open("w", encoding="utf-8-sig", newline="") as fp:
+        writer = csv.writer(fp)
+        writer.writerow(csv_headers)
+        for rec in sorted_records:
+            h1, h5, h20 = rec["h1"], rec["h5"], rec["h20"]
+            writer.writerow(
+                [
+                    rec["base_date"],
+                    rec.get("saved_at", ""),
+                    f"{rec['close']:.2f}",
+                    _fmt_pct_cell(rec.get("ret_1d")),
+                    _fmt_pct_cell(rec.get("tsm_ret")),
+                    _fmt_pct_cell(rec.get("sox_ret")),
+                    _fmt_pct_cell(rec.get("tx_night_ret")),
+                    f"{rec.get('rsi14', 0):.2f}",
+                    h1["consensus"],
+                    f"{h1['rf_prob_up'] * 100:.1f}",
+                    f"{h1['lr_prob_up'] * 100:.1f}",
+                    _fmt_pct_cell(h1.get("actual_return")),
+                    _fmt_hit(h1.get("hit")),
+                    h5["consensus"],
+                    f"{h5['rf_prob_up'] * 100:.1f}",
+                    f"{h5['lr_prob_up'] * 100:.1f}",
+                    _fmt_pct_cell(h5.get("actual_return")),
+                    _fmt_hit(h5.get("hit")),
+                    h20["consensus"],
+                    f"{h20['rf_prob_up'] * 100:.1f}",
+                    f"{h20['lr_prob_up'] * 100:.1f}",
+                    _fmt_pct_cell(h20.get("actual_return")),
+                    _fmt_hit(h20.get("hit")),
+                ]
+            )
+
+    return sorted_records
+
+
 def build_payload(dataset: MarketDataset) -> Dict[str, Any]:
-    """預先運算全部 6 組（預測天數 × 模型）的訓練、測試與樣本外資料，供靜態網頁即時互動切換。"""
+    """預先運算全部 6 組（預測天數 × 模型）的訓練、測試、樣本外資料與每日自動存檔紀錄。"""
     snap = dataset.latest_tx_night_snapshot
     latest_row = dataset.df.iloc[-1]
+    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     models_payload: Dict[str, Any] = {}
     horizons = [1, 5, 20]
@@ -163,8 +367,10 @@ def build_payload(dataset: MarketDataset) -> Dict[str, Any]:
                 },
             }
 
+    daily_archive = _update_daily_archive(dataset, models_payload, generated_at)
+
     return {
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "generated_at": generated_at,
         "meta": {
             "raw_start_date": dataset.raw_start_date.strftime("%Y-%m-%d"),
             "raw_end_date": dataset.raw_end_date.strftime("%Y-%m-%d"),
@@ -189,6 +395,7 @@ def build_payload(dataset: MarketDataset) -> Dict[str, Any]:
             },
         },
         "models": models_payload,
+        "daily_archive": daily_archive,
     }
 
 
@@ -271,12 +478,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-size: 1.02rem;
       color: var(--text);
     }
-    .topbar-nav {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-    }
+    .topbar-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .nav-link {
       text-decoration: none;
       color: #475569;
@@ -287,12 +489,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       transition: background 0.15s ease, color 0.15s ease;
     }
     .nav-link:hover { background: #f1f5f9; color: var(--accent); }
-    .auth-actions {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
+    .auth-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
     /* 按鈕樣式 */
     .btn {
@@ -312,11 +509,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-family: inherit;
     }
     .btn:hover { background: #f8fafc; border-color: #cbd5e1; }
-    .btn-primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #ffffff;
-    }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
     .btn-primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
     .btn-google {
       background: #ffffff;
@@ -325,21 +518,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
       padding: 8px 15px;
     }
-    .btn-google:hover {
-      background: #f8fafc;
-      border-color: #94a3b8;
-      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
-    }
-    .btn-danger {
-      background: #fee2e2;
-      border-color: #fecaca;
-      color: #b91c1c;
-    }
+    .btn-google:hover { background: #f8fafc; border-color: #94a3b8; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12); }
+    .btn-danger { background: #fee2e2; border-color: #fecaca; color: #b91c1c; }
     .btn-danger:hover { background: #fecaca; }
     .btn-sm { padding: 4px 10px; font-size: 0.78rem; border-radius: 7px; }
     .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
-    /* 使用者頭像與狀態徽章 */
+    /* 頭像與狀態徽章 */
     .avatar {
       width: 28px;
       height: 28px;
@@ -376,17 +561,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       color: #1e40af;
       border: 1px solid #bfdbfe;
     }
-    .user-chip.admin {
-      background: #fef3c7;
-      color: #92400e;
-      border-color: #fcd34d;
-    }
+    .user-chip.admin { background: #fef3c7; color: #92400e; border-color: #fcd34d; }
 
-    .app-shell {
-      display: grid;
-      grid-template-columns: 300px 1fr;
-      min-height: calc(100vh - 56px);
-    }
+    .app-shell { display: grid; grid-template-columns: 300px 1fr; min-height: calc(100vh - 56px); }
 
     /* 側邊欄 */
     .sidebar {
@@ -401,13 +578,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .sidebar h2 { margin: 0 0 4px 0; font-size: 1.15rem; font-weight: 800; }
     .sidebar .sub { font-size: 0.81rem; color: var(--text-muted); margin-bottom: 16px; }
     .control-group { margin-bottom: 16px; }
-    .control-label {
-      display: block;
-      font-size: 0.85rem;
-      font-weight: 700;
-      color: #334155;
-      margin-bottom: 7px;
-    }
+    .control-label { display: block; font-size: 0.85rem; font-weight: 700; color: #334155; margin-bottom: 7px; }
     .radio-stack { display: flex; flex-direction: column; gap: 6px; }
     .radio-btn {
       display: flex;
@@ -441,55 +612,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     .meta-box div { margin-bottom: 5px; }
     .meta-box div:last-child { margin-bottom: 0; }
-    .meta-box code {
-      background: #e2e8f0;
-      padding: 1px 5px;
-      border-radius: 5px;
-      font-size: 0.77rem;
-      color: #0f172a;
-    }
+    .meta-box code { background: #e2e8f0; padding: 1px 5px; border-radius: 5px; font-size: 0.77rem; color: #0f172a; }
 
     /* 主畫面 */
-    .main {
-      padding: 24px 28px 48px 28px;
-      max-width: 1460px;
-      width: 100%;
-      margin: 0 auto;
-    }
-    .header-row {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 10px;
-      margin-bottom: 18px;
-    }
+    .main { padding: 24px 28px 48px 28px; max-width: 1460px; width: 100%; margin: 0 auto; }
+    .header-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 18px; }
     .header-row h1 { margin: 0 0 6px 0; font-size: 1.7rem; font-weight: 800; }
     .header-desc { margin: 0; color: #475569; font-size: 0.91rem; }
-    .badge-stamp {
-      background: #e0e7ff;
-      color: #3730a3;
-      padding: 6px 12px;
-      border-radius: 999px;
-      font-size: 0.79rem;
-      font-weight: 700;
-      white-space: nowrap;
-    }
+    .badge-stamp { background: #e0e7ff; color: #3730a3; padding: 6px 12px; border-radius: 999px; font-size: 0.79rem; font-weight: 700; white-space: nowrap; }
 
     /* KPI 卡片 */
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 16px;
-      margin-bottom: 14px;
-    }
-    .kpi-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 18px 20px;
-      box-shadow: var(--shadow);
-    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 14px; }
+    .kpi-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow); }
     .kpi-card.up { border-top: 4px solid var(--up); background: linear-gradient(180deg, var(--up-bg) 0%, #ffffff 44%); }
     .kpi-card.down { border-top: 4px solid var(--down); background: linear-gradient(180deg, var(--down-bg) 0%, #ffffff 44%); }
     .kpi-card.neutral { border-top: 4px solid var(--accent); background: linear-gradient(180deg, var(--accent-bg) 0%, #ffffff 44%); }
@@ -536,14 +670,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       scroll-margin-top: 72px;
     }
     .charts-grid .panel { margin-bottom: 0; }
-    .panel-header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 6px;
-    }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
     .panel h3 { margin: 0 0 4px 0; font-size: 1.1rem; font-weight: 800; }
     .panel-note { font-size: 0.82rem; color: var(--text-muted); margin-bottom: 12px; }
 
@@ -554,6 +681,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     th { background: var(--surface-soft); font-weight: 700; color: #334155; position: sticky; top: 0; z-index: 1; }
     tr:last-child td { border-bottom: none; }
     tr:hover td { background: #f8fafc; }
+
+    /* 命中驗證徽章 */
+    .hit-pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 800;
+    }
+    .hit-pill.yes { background: #dcfce7; color: #15803d; }
+    .hit-pill.no { background: #fee2e2; color: #b91c1c; }
+    .hit-pill.pending { background: #f1f5f9; color: #64748b; }
 
     /* Tabs */
     .tabs-bar { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 2px solid var(--border); margin-bottom: 16px; }
@@ -575,7 +714,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .tab-pane.active { display: block; }
     .eval-grid { display: grid; grid-template-columns: 1fr 1.15fr; gap: 20px; align-items: start; }
 
-    /* Firebase 尚未設定提示 */
     .fb-warning {
       background: var(--amber-bg);
       border: 1px solid #fde68a;
@@ -588,15 +726,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       display: none;
     }
 
-    /* =====================================================================
-       功能 2：站長預測三週期前台展示 + 管理者編輯面板 + 歷史紀錄
-       ===================================================================== */
-    .prediction-cards-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 16px;
-      margin-bottom: 18px;
-    }
+    /* 站長預測專區 */
+    .prediction-cards-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 18px; }
     .pred-card {
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -612,14 +743,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .pred-card.empty { border-top: 4px solid #cbd5e1; }
 
     .pred-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .period-tag {
-      font-size: 0.78rem;
-      font-weight: 800;
-      padding: 3px 9px;
-      border-radius: 999px;
-      background: #e2e8f0;
-      color: #334155;
-    }
+    .period-tag { font-size: 0.78rem; font-weight: 800; padding: 3px 9px; border-radius: 999px; background: #e2e8f0; color: #334155; }
+    .auto-tag { font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; background: #e0e7ff; color: #3730a3; }
     .pred-date { font-size: 0.78rem; color: var(--text-muted); font-weight: 600; }
     .dir-badge {
       display: inline-flex;
@@ -635,16 +760,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .dir-badge.down { background: #dcfce7; color: #15803d; }
     .dir-badge.flat { background: #dbeafe; color: #1d4ed8; }
     .pred-headline { font-size: 1rem; font-weight: 800; color: var(--text); margin: 2px 0; }
-    .pred-body {
-      font-size: 0.86rem;
-      color: #334155;
-      white-space: pre-wrap;
-      word-break: break-word;
-      line-height: 1.6;
-    }
+    .pred-body { font-size: 0.86rem; color: #334155; white-space: pre-wrap; word-break: break-word; line-height: 1.6; }
     .pred-empty-text { font-size: 0.85rem; color: var(--text-muted); padding: 14px 0; }
 
-    /* 管理者專屬編輯面板（預設隱藏，僅 ADMIN_EMAIL 登入後顯示） */
+    /* 管理者專屬編輯面板 */
     .admin-panel {
       display: none;
       background: #fffbeb;
@@ -653,15 +772,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       padding: 18px 20px;
       margin-bottom: 20px;
     }
-    .admin-panel-title {
+    .admin-panel-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .admin-panel-title h4 { margin: 0; font-size: 1rem; font-weight: 800; color: #92400e; }
+    .autosave-bar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
+      background: #ffffff;
+      border: 1px solid #fde68a;
+      border-radius: 10px;
+      padding: 10px 14px;
       margin-bottom: 14px;
+      font-size: 0.83rem;
     }
-    .admin-panel-title h4 { margin: 0; font-size: 1rem; font-weight: 800; color: #92400e; }
+    .autosave-toggle { display: inline-flex; align-items: center; gap: 7px; font-weight: 700; color: #1e293b; cursor: pointer; }
+    .autosave-toggle input { accent-color: var(--accent); width: 16px; height: 16px; cursor: pointer; }
+
     .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
     .form-field { display: flex; flex-direction: column; gap: 6px; }
     .form-field.full { grid-column: 1 / -1; }
@@ -697,14 +825,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .pill-choice input { margin: 0; accent-color: var(--accent); }
     .pill-choice.active { border-color: var(--accent); background: #eff6ff; color: #1d4ed8; }
 
-    .history-toolbar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 12px;
-    }
+    .history-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
     .filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
     .filter-pill {
       border: 1px solid var(--border);
@@ -720,96 +841,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .filter-pill.active { background: var(--accent); border-color: var(--accent); color: #ffffff; }
 
     .history-list { display: flex; flex-direction: column; gap: 10px; }
-    .history-item {
-      border: 1px solid var(--border);
-      border-radius: 11px;
-      padding: 13px 16px;
-      background: var(--surface);
-    }
-    .history-item-head {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 6px;
-    }
+    .history-item { border: 1px solid var(--border); border-radius: 11px; padding: 13px 16px; background: var(--surface); }
+    .history-item-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
     .history-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .history-item-actions { display: flex; gap: 6px; }
 
-    /* =====================================================================
-       功能 3：會員 Google 登入討論留言區
-       ===================================================================== */
-    .comment-compose {
-      background: var(--surface-soft);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px 18px;
-      margin-bottom: 18px;
-    }
-    .login-gate {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .member-profile-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 12px;
-    }
+    /* 討論留言區 */
+    .comment-compose { background: var(--surface-soft); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 18px; }
+    .login-gate { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .member-profile-row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
     .comment-list { display: flex; flex-direction: column; gap: 12px; }
-    .comment-item {
-      border: 1px solid var(--border);
-      border-radius: 11px;
-      padding: 14px 16px;
-      background: var(--surface);
-    }
-    .comment-head {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 8px;
-    }
+    .comment-item { border: 1px solid var(--border); border-radius: 11px; padding: 14px 16px; background: var(--surface); }
+    .comment-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
     .comment-author { display: flex; align-items: center; gap: 9px; font-weight: 800; font-size: 0.9rem; }
-    .admin-tag {
-      font-size: 0.72rem;
-      font-weight: 800;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: #fef3c7;
-      color: #92400e;
-      border: 1px solid #fcd34d;
-    }
-    .self-tag {
-      font-size: 0.72rem;
-      font-weight: 700;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: #eff6ff;
-      color: #1d4ed8;
-    }
+    .admin-tag { font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+    .self-tag { font-size: 0.72rem; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: #eff6ff; color: #1d4ed8; }
     .comment-time { font-size: 0.77rem; color: var(--text-muted); font-weight: 500; }
-    .comment-body {
-      font-size: 0.89rem;
-      color: #1e293b;
-      white-space: pre-wrap;
-      word-break: break-word;
-      line-height: 1.6;
-      padding-left: 37px;
-    }
+    .comment-body { font-size: 0.89rem; color: #1e293b; white-space: pre-wrap; word-break: break-word; line-height: 1.6; padding-left: 37px; }
 
-    .form-msg {
-      font-size: 0.83rem;
-      padding: 9px 11px;
-      border-radius: 8px;
-      margin-bottom: 12px;
-      display: none;
-    }
+    .form-msg { font-size: 0.83rem; padding: 9px 11px; border-radius: 8px; margin-bottom: 12px; display: none; }
     .form-msg.error { display: block; background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
     .form-msg.success { display: block; background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; }
 
@@ -832,13 +882,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     .toast.show { opacity: 1; transform: translateY(0); }
 
-    .disclaimer {
-      font-size: 0.8rem;
-      color: var(--text-muted);
-      border-top: 1px solid var(--border);
-      padding-top: 14px;
-      margin-top: 8px;
-    }
+    .disclaimer { font-size: 0.8rem; color: var(--text-muted); border-top: 1px solid var(--border); padding-top: 14px; margin-top: 8px; }
 
     @media (max-width: 1120px) {
       .app-shell { grid-template-columns: 1fr; }
@@ -855,13 +899,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <!-- 頂部導覽列（含 Google 帳號一鍵登入與管理者狀態顯示） -->
+  <!-- 頂部導覽列 -->
   <header class="topbar">
     <div class="topbar-brand">
       <span>📈 006208 漲跌預測與回測分析</span>
     </div>
     <nav class="topbar-nav">
       <a class="nav-link" href="#section-ml">模型儀表板</a>
+      <a class="nav-link" href="#section-archive">每日自動存檔</a>
       <a class="nav-link" href="#section-predictions">站長預測專區</a>
       <a class="nav-link" href="#section-comments">討論留言區</a>
     </nav>
@@ -1042,20 +1087,53 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <!-- =================================================================
-           區塊二：站長預測發布與歷史紀錄（整合 Firebase Firestore）
+           區塊一點五：每日模型預測自動存檔紀錄（GitHub Actions / 本機自動累計 + 命中驗證）
+           ================================================================= -->
+      <section class="panel" id="section-archive">
+        <div class="panel-header">
+          <div>
+            <h3>🗂️ 每日模型預測自動存檔紀錄（含事後實際命中驗證）</h3>
+            <div class="panel-note" style="margin-bottom:0;">
+              每個交易日更新模型時自動寫入 <code>data/prediction_history.json</code> 與 <code>.csv</code>（同日覆寫不重複），並於未來收盤價產生後自動驗證是否命中。
+            </div>
+          </div>
+          <button type="button" class="btn btn-sm" id="btn-download-archive-csv">⬇️ 下載歷史存檔 CSV</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基準交易日</th>
+                <th>006208 收盤</th>
+                <th>夜盤 TX(%)</th>
+                <th>隔日預測 (RF / LR)</th>
+                <th>隔日實際驗證</th>
+                <th>5 日預測 (RF / LR)</th>
+                <th>5 日實際驗證</th>
+                <th>20 日預測 (RF / LR)</th>
+                <th>20 日實際驗證</th>
+              </tr>
+            </thead>
+            <tbody id="daily-archive-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- =================================================================
+           區塊二：站長預測發布與雲端自動存檔（整合 Firebase Firestore）
            ================================================================= -->
       <section class="panel" id="section-predictions">
         <div class="panel-header">
           <div>
-            <h3>📣 站長每日 / 每週 / 每月觀點與預測</h3>
+            <h3>📣 站長每日 / 每週 / 每月觀點與預測（雲端自動存檔）</h3>
             <div class="panel-note" style="margin-bottom:0;">
-              即時同步 Firebase Firestore 雲端預測紀錄；所有人皆可瀏覽最新三週期結論與歷史紀錄，僅管理者 Google 帳號登入後顯示編輯面板。
+              即時同步 Firebase Firestore 雲端預測紀錄；管理者登入後會自動將最新基準日的模型三週期預測存檔至雲端，並可隨時編輯補充主觀分析。
             </div>
           </div>
         </div>
 
         <div class="fb-warning" id="fb-warning-pred">
-          ⚠️ <b>尚未設定 Firebase 連線資訊</b>：請開啟 <code>index.html</code> 最上方的 <code>ADMIN_EMAIL</code> 與 <code>FIREBASE_CONFIG</code> 貼上你自己的設定值（詳見 <code>firebase-setup-guide.md</code>），貼上後即可啟用 Google 一鍵登入、雲端預測存檔與討論留言區。
+          ⚠️ <b>尚未設定 Firebase 連線資訊</b>：請開啟 <code>index.html</code> 最上方的 <code>ADMIN_EMAIL</code> 與 <code>FIREBASE_CONFIG</code> 貼上你自己的設定值（詳見 <code>firebase-setup-guide.md</code>）。
         </div>
 
         <!-- 管理者專屬編輯面板（一般訪客與一般會員完全看不到） -->
@@ -1064,6 +1142,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <h4 id="admin-form-title">🛠️ 管理者預測編輯面板（新增發布）</h4>
             <button type="button" class="btn btn-sm" id="btn-cancel-edit" style="display:none;">取消編輯模式</button>
           </div>
+
+          <!-- 雲端自動存檔控制列 -->
+          <div class="autosave-bar">
+            <label class="autosave-toggle">
+              <input type="checkbox" id="chk-autosave-firestore" checked />
+              <span>🤖 每日模型預測自動存檔至雲端（登入時偵測尚未存檔的最新交易日，自動建立隔日 / 下週 / 下個月紀錄）</span>
+            </label>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="hint" id="autosave-status" style="margin:0;">待檢查</span>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-sync-daily-now">⚡ 立即存檔今日模型預測</button>
+            </div>
+          </div>
+
           <div class="form-msg" id="pred-form-msg"></div>
           <form id="prediction-form">
             <input type="hidden" id="pred-edit-id" value="" />
@@ -1115,10 +1206,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="pred-card empty"><div class="pred-empty-text">載入中...</div></div>
         </div>
 
-        <!-- 歷史預測紀錄（依基準日期排序檢視 / 管理者可修改或刪除） -->
+        <!-- 歷史預測紀錄 -->
         <hr class="divider" />
         <div class="history-toolbar">
-          <h4 style="margin:0;font-size:0.96rem;">📜 歷史預測紀錄（依基準日期由新到舊）</h4>
+          <h4 style="margin:0;font-size:0.96rem;">📜 雲端歷史預測紀錄（依基準日期由新到舊）</h4>
           <div class="filter-pills" id="history-filter-pills">
             <button type="button" class="filter-pill active" data-filter="all">全部週期</button>
             <button type="button" class="filter-pill" data-filter="next_day">隔日預測</button>
@@ -1150,7 +1241,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <div class="comment-compose">
-          <!-- 未登入訪客提示 -->
           <div id="comment-guest-gate" class="login-gate">
             <div>
               <b>想參與 006208 盤勢討論嗎？</b>
@@ -1167,7 +1257,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </button>
           </div>
 
-          <!-- 已登入會員留言表單 -->
           <div id="comment-member-box" style="display:none;">
             <div class="member-profile-row" id="comment-member-profile"></div>
             <div class="form-msg" id="comment-form-msg"></div>
@@ -1191,7 +1280,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 即時留言列表 -->
         <div class="comment-list" id="comment-list">
           <div class="hint">載入留言中...</div>
         </div>
@@ -1203,15 +1291,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </main>
   </div>
 
-  <!-- 底部浮動提示 Toast -->
   <div class="toast" id="toast"></div>
 
-  <!-- 006208 預先計算之機器學習模型與回測資料 -->
+  <!-- 006208 預先計算之機器學習模型、回測與每日存檔資料 -->
   <script>
     window.DASHBOARD_DATA = __DASHBOARD_JSON__;
   </script>
 
-  <!-- 1. 006208 機器學習預測與回測儀表板邏輯 -->
+  <!-- 1. 006208 機器學習預測、回測儀表板與每日存檔表邏輯 -->
   <script>
     (function () {
       const DATA = window.DASHBOARD_DATA;
@@ -1315,6 +1402,46 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           bhStats,
           evalMetrics: { accuracy, precision, recall, f1, cm: [[tn, fp], [fn, tp]] },
         };
+      }
+
+      function renderDailyArchive() {
+        const archive = DATA.daily_archive || [];
+        const tbody = document.getElementById("daily-archive-tbody");
+        if (!archive.length) {
+          tbody.innerHTML = '<tr><td colspan="9" class="hint">尚無自動存檔紀錄。</td></tr>';
+          return;
+        }
+
+        function dirTag(dir) {
+          if (dir === "看漲") return '<b class="text-up">▲ 看漲</b>';
+          if (dir === "看跌") return '<b class="text-down">▼ 看跌</b>';
+          return '<b class="text-flat">◆ 盤整</b>';
+        }
+
+        function hitCell(hObj) {
+          if (hObj.actual_return === null || hObj.actual_return === undefined) {
+            return '<span class="hit-pill pending">待收盤驗證</span>';
+          }
+          const retStr = fmtPct(hObj.actual_return);
+          const pill = hObj.hit
+            ? '<span class="hit-pill yes">🎯 命中</span>'
+            : '<span class="hit-pill no">❌ 未命中</span>';
+          return `${retStr} ${pill}`;
+        }
+
+        tbody.innerHTML = archive.map((r) => `
+          <tr>
+            <td><b>${r.base_date}</b></td>
+            <td>${Number(r.close).toFixed(2)}</td>
+            <td class="${r.tx_night_ret >= 0 ? "text-up" : "text-down"}"><b>${fmtPct(r.tx_night_ret)}</b></td>
+            <td>${dirTag(r.h1.consensus)} (${(r.h1.rf_prob_up * 100).toFixed(0)}% / ${(r.h1.lr_prob_up * 100).toFixed(0)}%)</td>
+            <td>${hitCell(r.h1)}</td>
+            <td>${dirTag(r.h5.consensus)} (${(r.h5.rf_prob_up * 100).toFixed(0)}% / ${(r.h5.lr_prob_up * 100).toFixed(0)}%)</td>
+            <td>${hitCell(r.h5)}</td>
+            <td>${dirTag(r.h20.consensus)} (${(r.h20.rf_prob_up * 100).toFixed(0)}% / ${(r.h20.lr_prob_up * 100).toFixed(0)}%)</td>
+            <td>${hitCell(r.h20)}</td>
+          </tr>
+        `).join("");
       }
 
       function renderAll() {
@@ -1464,6 +1591,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         document.getElementById("detail-tbody").innerHTML = detailHtml.join("");
 
+        renderDailyArchive();
         renderCharts(m, bt, shortModelName);
       }
 
@@ -1683,6 +1811,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           a.click();
           URL.revokeObjectURL(url);
         });
+
+        document.getElementById("btn-download-archive-csv").addEventListener("click", () => {
+          const archive = DATA.daily_archive || [];
+          const header = ["基準日期","006208收盤價","台指期夜盤(%)","隔日方向","隔日RF機率(%)","隔日LR機率(%)","隔日實際漲跌(%)","隔日命中","5日方向","5日RF機率(%)","5日LR機率(%)","5日實際漲跌(%)","5日命中","20日方向","20日RF機率(%)","20日LR機率(%)","20日實際漲跌(%)","20日命中"];
+          const lines = [header.join(",")];
+          const hitText = (v) => (v === true ? "命中" : v === false ? "未命中" : "待驗證");
+          const optPct = (v) => (v === null || v === undefined ? "" : (v * 100).toFixed(2));
+          for (const r of archive) {
+            lines.push([
+              r.base_date, r.close.toFixed(2), (r.tx_night_ret * 100).toFixed(2),
+              r.h1.consensus, (r.h1.rf_prob_up * 100).toFixed(1), (r.h1.lr_prob_up * 100).toFixed(1), optPct(r.h1.actual_return), hitText(r.h1.hit),
+              r.h5.consensus, (r.h5.rf_prob_up * 100).toFixed(1), (r.h5.lr_prob_up * 100).toFixed(1), optPct(r.h5.actual_return), hitText(r.h5.hit),
+              r.h20.consensus, (r.h20.rf_prob_up * 100).toFixed(1), (r.h20.lr_prob_up * 100).toFixed(1), optPct(r.h20.actual_return), hitText(r.h20.hit),
+            ].join(","));
+          }
+          const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "006208_daily_prediction_archive.csv";
+          a.click();
+          URL.revokeObjectURL(url);
+        });
       }
 
       window.initDashboard = function () { renderAll(); };
@@ -1691,7 +1842,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     })();
   </script>
 
-  <!-- 2. Firebase Google 一鍵登入 + Firestore（管理者預測編輯 & 會員留言區） -->
+  <!-- 2. Firebase Google 一鍵登入 + Firestore（管理者預測編輯、每日自動存檔 & 會員留言區） -->
   <script>
     (function () {
       const GOOGLE_ICON_SVG = `
@@ -1704,10 +1855,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `;
 
       const PERIOD_META = {
-        next_day: { label: "隔日預測", icon: "📅" },
-        next_week: { label: "下週預測", icon: "📆" },
-        next_month: { label: "下個月預測", icon: "🗓️" },
+        next_day: { label: "隔日預測", icon: "📅", horizon: 1 },
+        next_week: { label: "下週預測", icon: "📆", horizon: 5 },
+        next_month: { label: "下個月預測", icon: "🗓️", horizon: 20 },
       };
+
+      const AUTOSAVE_PREF_KEY = "stock006208_autosave_firestore_v1";
 
       const fbState = {
         ready: false,
@@ -1716,11 +1869,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         provider: null,
         user: null,
         predictions: [],
+        predictionsLoaded: false,
+        autoSaveTriggeredForDate: null,
         comments: [],
         historyFilter: "all",
       };
 
-      // 工具函式
       function escapeHtml(str) {
         return String(str || "")
           .replace(/&/g, "&amp;")
@@ -1813,7 +1967,119 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       // -------------------------------------------------------------------
-      // Google 帳號一鍵登入（signInWithPopup + GoogleAuthProvider）與登出
+      // 每日模型預測自動存檔至 Firestore（固定文件 ID，同日絕不重複建立）
+      // -------------------------------------------------------------------
+      function isAutoSaveEnabled() {
+        const saved = localStorage.getItem(AUTOSAVE_PREF_KEY);
+        return saved === null ? true : saved === "true";
+      }
+
+      function buildAutoPredictionDocs() {
+        const data = window.DASHBOARD_DATA;
+        if (!data || !data.meta || !data.models) return [];
+        const meta = data.meta;
+        const baseDate = meta.latest_tw_date;
+        const lf = meta.latest_features || {};
+
+        const fmtSignPct = (v) => {
+          const p = (Number(v || 0) * 100);
+          return `${p >= 0 ? "+" : ""}${p.toFixed(2)}%`;
+        };
+
+        return Object.entries(PERIOD_META).map(([periodKey, pInfo]) => {
+          const h = pInfo.horizon;
+          const rf = data.models[`${h}_random_forest`];
+          const lr = data.models[`${h}_logistic_regression`];
+          const rfPct = (rf.next_prob_up * 100).toFixed(1);
+          const lrPct = (lr.next_prob_up * 100).toFixed(1);
+          const rfUp = rf.next_prob_up >= 0.5;
+          const lrUp = lr.next_prob_up >= 0.5;
+          const direction = rfUp && lrUp ? "看漲" : (!rfUp && !lrUp ? "看跌" : "盤整");
+          const top3 = rf.feature_importance.slice(0, 3).map((x) => `${x.label}(${x.importance_pct.toFixed(1)}%)`).join("、");
+
+          const headline = `[AI模型自動存檔] ${pInfo.label}${direction}（隨機森林 ${rfPct}%／邏輯斯 ${lrPct}%）`;
+          const content = [
+            `【006208 量化模型每日自動存檔】`,
+            `• 基準交易日：${baseDate}（還原收盤價 ${meta.latest_close.toFixed(2)}，當日 ${fmtSignPct(lf.Ret_1D)}）`,
+            `• 隨機森林預測上漲機率：${rfPct}%（${rfUp ? "看漲" : "看跌"}）`,
+            `• 邏輯斯回歸預測上漲機率：${lrPct}%（${lrUp ? "看漲" : "看跌"}）`,
+            `• 兩模型綜合結論：${direction}`,
+            `• 隔夜關鍵因子：TSM ${fmtSignPct(lf.TSM_Prev_Ret)}｜費半 ^SOX ${fmtSignPct(lf.SOX_Prev_Ret)}｜台指期夜盤 ${fmtSignPct(lf.TX_Night_Ret)}`,
+            `• 技術面快照：RSI14 = ${Number(lf.RSI_14 || 0).toFixed(2)}｜MA5 乖離 ${fmtSignPct(lf.MA5_Bias)}｜MA20 乖離 ${fmtSignPct(lf.MA20_Bias)}`,
+            `• 影響力前三指標：${top3}`,
+          ].join("\n");
+
+          return {
+            docId: `auto_${baseDate}_${periodKey}`,
+            payload: {
+              baseDate,
+              period: periodKey,
+              direction,
+              headline,
+              content,
+              autoGenerated: true,
+              authorEmail: fbState.user ? fbState.user.email : "",
+            },
+          };
+        });
+      }
+
+      async function syncDailyModelToFirestore(forceOverwrite = false) {
+        if (!fbState.ready || !isAdminUser(fbState.user)) return;
+        const docs = buildAutoPredictionDocs();
+        if (!docs.length) return;
+
+        const baseDate = docs[0].payload.baseDate;
+        const statusEl = document.getElementById("autosave-status");
+        const existingIds = new Set(fbState.predictions.map((p) => p.id));
+        const toWrite = forceOverwrite
+          ? docs
+          : docs.filter((d) => !existingIds.has(d.docId));
+
+        if (!toWrite.length) {
+          statusEl.textContent = `✅ ${baseDate} 三週期模型預測已自動存檔於雲端`;
+          return;
+        }
+
+        statusEl.textContent = `⏳ 正在自動存檔 ${baseDate} 模型預測...`;
+        try {
+          const batch = fbState.db.batch();
+          for (const item of toWrite) {
+            const ref = fbState.db.collection("predictions").doc(item.docId);
+            const dataToSave = {
+              ...item.payload,
+              updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+            };
+            if (!existingIds.has(item.docId)) {
+              dataToSave.createdAt = firebase.firestore.FieldValue.serverTimestamp();
+            }
+            batch.set(ref, dataToSave, { merge: true });
+          }
+          await batch.commit();
+          statusEl.textContent = `✅ 已自動存檔 ${baseDate} 三週期模型預測`;
+          showToast(`🤖 已自動儲存 ${baseDate} 模型預測（隔日／下週／下個月）至雲端！`);
+        } catch (err) {
+          statusEl.textContent = `⚠️ 自動存檔失敗：${translateFirebaseError(err)}`;
+        }
+      }
+
+      function maybeTriggerAutoSave() {
+        if (!fbState.ready || !fbState.predictionsLoaded || !isAdminUser(fbState.user)) return;
+        const baseDate = window.DASHBOARD_DATA && window.DASHBOARD_DATA.meta ? window.DASHBOARD_DATA.meta.latest_tw_date : null;
+        if (!baseDate) return;
+
+        const statusEl = document.getElementById("autosave-status");
+        if (!isAutoSaveEnabled()) {
+          statusEl.textContent = "已關閉自動存檔（可點右側手動存檔）";
+          return;
+        }
+        if (fbState.autoSaveTriggeredForDate === baseDate) return;
+        fbState.autoSaveTriggeredForDate = baseDate;
+        syncDailyModelToFirestore(false);
+      }
+
+      // -------------------------------------------------------------------
+      // Google 一鍵登入與登出
       // -------------------------------------------------------------------
       async function handleGoogleLogin() {
         if (!fbState.ready) {
@@ -1825,7 +2091,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const result = await fbState.auth.signInWithPopup(fbState.provider);
           const user = result.user;
           if (isAdminUser(user)) {
-            showToast(`🛡️ 管理者 ${user.displayName || user.email} 登入成功！已解鎖編輯面板`);
+            showToast(`🛡️ 管理者 ${user.displayName || user.email} 登入成功！`);
           } else {
             showToast(`✅ 歡迎 ${user.displayName || user.email}！現在可以發表留言`);
           }
@@ -1837,13 +2103,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       async function handleLogout() {
         if (!fbState.auth) return;
         await fbState.auth.signOut();
+        fbState.autoSaveTriggeredForDate = null;
         document.getElementById("comment-nickname").value = "";
         resetPredictionForm();
         showToast("👋 已登出 Google 帳號");
       }
 
       // -------------------------------------------------------------------
-      // UI 渲染：頂部 Google 登入狀態 + 管理者編輯面板權限控制 + 留言輸入框
+      // UI 渲染：頂部登入列、管理者面板、預測卡片與留言區
       // -------------------------------------------------------------------
       function renderAuthUI() {
         const user = fbState.user;
@@ -1872,10 +2139,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           document.getElementById("btn-logout").addEventListener("click", handleLogout);
         }
 
-        // 嚴格權限控制：僅白名單管理者 Gmail 看得到編輯面板
         document.getElementById("admin-panel").style.display = admin ? "block" : "none";
 
-        // 留言區狀態切換
         const guestGate = document.getElementById("comment-guest-gate");
         const memberBox = document.getElementById("comment-member-box");
         if (user) {
@@ -1883,9 +2148,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           memberBox.style.display = "block";
           const defaultName = user.displayName || (user.email || "會員").split("@")[0];
           const nickInput = document.getElementById("comment-nickname");
-          if (!nickInput.value.trim()) {
-            nickInput.value = defaultName;
-          }
+          if (!nickInput.value.trim()) nickInput.value = defaultName;
           document.getElementById("comment-email-display").value = user.email || "";
           document.getElementById("comment-member-profile").innerHTML = `
             ${renderAvatarHtml(user.photoURL, defaultName, true)}
@@ -1904,11 +2167,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         renderPredictions();
         renderComments();
+        maybeTriggerAutoSave();
       }
 
-      // -------------------------------------------------------------------
-      // UI 渲染：前台三週期最新預測卡片 + 歷史預測紀錄
-      // -------------------------------------------------------------------
       function dirClass(direction) {
         if (direction === "看漲") return "up";
         if (direction === "看跌") return "down";
@@ -1935,7 +2196,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const list = sortedPredictions();
         const admin = isAdminUser(fbState.user);
 
-        // 1. 三週期最新卡片
         const cardsContainer = document.getElementById("latest-prediction-cards");
         const periods = ["next_day", "next_week", "next_month"];
         cardsContainer.innerHTML = periods.map((pKey) => {
@@ -1960,21 +2220,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <span class="period-tag">${meta.icon} ${meta.label}</span>
                 <span class="pred-date">基準日：${escapeHtml(latest.baseDate)}</span>
               </div>
-              <div class="dir-badge ${dc}">${dirArrow(latest.direction)} ${escapeHtml(latest.direction)}</div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="dir-badge ${dc}">${dirArrow(latest.direction)} ${escapeHtml(latest.direction)}</span>
+                ${latest.autoGenerated ? '<span class="auto-tag">🤖 自動存檔</span>' : ""}
+              </div>
               <div class="pred-headline">${escapeHtml(headline)}</div>
               <div class="pred-body">${escapeHtml(latest.content)}</div>
             </div>
           `;
         }).join("");
 
-        // 2. 歷史預測紀錄（依篩選條件）
         const filtered = fbState.historyFilter === "all"
           ? list
           : list.filter((item) => item.period === fbState.historyFilter);
 
         const histEl = document.getElementById("prediction-history-list");
         if (!filtered.length) {
-          histEl.innerHTML = `<div class="hint">${fbState.ready ? "此分類目前尚無歷史預測紀錄。" : "完成 Firebase 設定後將自動顯示雲端歷史預測紀錄。"}</div>`;
+          histEl.innerHTML = `<div class="hint">${fbState.ready ? "此分類目前尚無雲端歷史預測紀錄。" : "完成 Firebase 設定後將自動顯示雲端歷史預測紀錄。"}</div>`;
           return;
         }
 
@@ -1994,6 +2256,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <div class="history-item-meta">
                   <span class="period-tag">${meta.icon} ${meta.label}</span>
                   <span class="dir-badge ${dc}" style="font-size:0.78rem;padding:2px 8px;">${dirArrow(item.direction)} ${escapeHtml(item.direction)}</span>
+                  ${item.autoGenerated ? '<span class="auto-tag">🤖 自動存檔</span>' : ""}
                   <b>${escapeHtml(headline)}</b>
                   <span class="pred-date">基準日：${escapeHtml(item.baseDate)}｜更新：${formatTimestamp(item.updatedAt || item.createdAt)}</span>
                 </div>
@@ -2014,9 +2277,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
-      // -------------------------------------------------------------------
-      // UI 渲染：討論留言區（顯示 Google 頭像、名稱、時間；本人或管理者可刪除）
-      // -------------------------------------------------------------------
       function renderComments() {
         const listEl = document.getElementById("comment-list");
         const countBadge = document.getElementById("comment-count-badge");
@@ -2041,7 +2301,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const delBtn = canDelete
             ? `<button type="button" class="btn btn-danger btn-sm" data-del-comment="${escapeHtml(c.id)}">🗑️ 刪除</button>`
             : "";
-
           const avatarHtml = renderAvatarHtml(c.photoURL, c.nickname || "訪客", false);
 
           return `
@@ -2066,9 +2325,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
       }
 
-      // -------------------------------------------------------------------
-      // 管理者預測 CRUD 操作
-      // -------------------------------------------------------------------
       function setRadioValue(name, value) {
         document.querySelectorAll(`input[name="${name}"]`).forEach((el) => {
           el.checked = el.value === value;
@@ -2133,6 +2389,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             direction: dirEl.value,
             headline,
             content,
+            autoGenerated: false,
             authorEmail: fbState.user.email,
             updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
           };
@@ -2164,9 +2421,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
-      // -------------------------------------------------------------------
-      // 留言新增與刪除（本人或管理者可刪除）
-      // -------------------------------------------------------------------
       async function handleSubmitComment(e) {
         e.preventDefault();
         if (!fbState.ready || !fbState.user) {
@@ -2217,11 +2471,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
-      // -------------------------------------------------------------------
-      // 綁定事件與初始化 Firebase
-      // -------------------------------------------------------------------
       function bindCommunityEvents() {
         document.getElementById("pred-date").value = todayISO();
+
+        const chkAuto = document.getElementById("chk-autosave-firestore");
+        chkAuto.checked = isAutoSaveEnabled();
+        chkAuto.addEventListener("change", () => {
+          localStorage.setItem(AUTOSAVE_PREF_KEY, String(chkAuto.checked));
+          if (chkAuto.checked) {
+            fbState.autoSaveTriggeredForDate = null;
+            maybeTriggerAutoSave();
+          } else {
+            document.getElementById("autosave-status").textContent = "已關閉自動存檔";
+          }
+        });
+        document.getElementById("btn-sync-daily-now").addEventListener("click", () => {
+          syncDailyModelToFirestore(true);
+        });
 
         document.querySelectorAll('#pred-period-group input[type="radio"]').forEach((el) => {
           el.addEventListener("change", () => setRadioValue("pred-period", el.value));
@@ -2268,17 +2534,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           fbState.provider.setCustomParameters({ prompt: "select_account" });
           fbState.ready = true;
 
-          // 監聽 Google 登入狀態
           fbState.auth.onAuthStateChanged((user) => {
             fbState.user = user;
             renderAuthUI();
           });
 
-          // 即時監聽管理者預測集合（predictions）
           fbState.db.collection("predictions").onSnapshot(
             (snapshot) => {
               fbState.predictions = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+              fbState.predictionsLoaded = true;
               renderPredictions();
+              maybeTriggerAutoSave();
             },
             (err) => {
               document.getElementById("prediction-history-list").innerHTML =
@@ -2286,7 +2552,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
           );
 
-          // 即時監聽討論留言集合（comments，依建立時間由新到舊）
           fbState.db.collection("comments").orderBy("createdAt", "desc").onSnapshot(
             (snapshot) => {
               fbState.comments = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
@@ -2316,7 +2581,7 @@ def generate_static_html(
     dataset: MarketDataset | None = None,
     output_path: Path = OUTPUT_HTML,
 ) -> Path:
-    """抓取最新資料（或重用既有 dataset），計算 6 組模型並輸出獨立互動網頁 index.html。"""
+    """抓取最新資料（或重用既有 dataset），計算 6 組模型、自動存檔每日紀錄並輸出 index.html。"""
     if dataset is None:
         dataset = fetch_and_build_features(period="5y")
 
@@ -2336,3 +2601,4 @@ if __name__ == "__main__":
     out = generate_static_html()
     size_kb = out.stat().st_size / 1024.0
     print(f"已成功產生獨立互動網頁：{out} ({size_kb:.1f} KB)")
+    print(f"已自動更新每日預測存檔：{ARCHIVE_JSON} 與 {ARCHIVE_CSV}")

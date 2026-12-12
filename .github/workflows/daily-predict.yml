@@ -1,0 +1,46 @@
+name: 每日自動更新 006208 預測與存檔
+
+on:
+  schedule:
+    # 台灣時間週一至週五 14:40（UTC 06:40），於台股收盤後自動抓取最新資料並存檔
+    - cron: "40 6 * * 1-5"
+  # 亦支援於 GitHub Actions 頁面手動點擊「Run workflow」立即執行
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-daily-prediction:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 檢出專案程式碼
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: 安裝必要套件
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 抓取最新資料、自動存檔預測並更新 index.html
+        run: |
+          python build_static_report.py
+
+      - name: 自動提交並推送每日存檔結果（觸發 GitHub Pages 更新）
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html data/prediction_history.json data/prediction_history.csv
+          if git diff --staged --quiet; then
+            echo "今日無新交易日變動，略過提交。"
+          else
+            TZ="Asia/Taipei" git commit -m "auto: 每日自動更新 006208 預測與存檔 ($(date +'%Y-%m-%d'))"
+            git push
+          fi
