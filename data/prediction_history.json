@@ -1,5 +1,50 @@
 [
   {
+    "base_date": "2026-12-17",
+    "saved_at": "2026-12-17 07:42",
+    "close": 202.15,
+    "ret_1d": 0.05617,
+    "tsm_ret": 0.05038,
+    "sox_ret": 0.05992,
+    "rsi14": 44.33,
+    "h1": {
+      "rf_prob_up": 0.5756,
+      "lr_prob_up": 0.5961,
+      "avg_prob_up": 0.5858,
+      "consensus": "看漲",
+      "rf_acc": 0.4892,
+      "lr_acc": 0.4892,
+      "actual_date": null,
+      "actual_close": null,
+      "actual_return": null,
+      "hit": null
+    },
+    "h5": {
+      "rf_prob_up": 0.6084,
+      "lr_prob_up": 0.4899,
+      "avg_prob_up": 0.5492,
+      "consensus": "盤整",
+      "rf_acc": 0.5435,
+      "lr_acc": 0.5826,
+      "actual_date": null,
+      "actual_close": null,
+      "actual_return": null,
+      "hit": null
+    },
+    "h20": {
+      "rf_prob_up": 0.8292,
+      "lr_prob_up": 0.7843,
+      "avg_prob_up": 0.8068,
+      "consensus": "看漲",
+      "rf_acc": 0.5463,
+      "lr_acc": 0.533,
+      "actual_date": null,
+      "actual_close": null,
+      "actual_return": null,
+      "hit": null
+    }
+  },
+  {
     "base_date": "2026-12-16",
     "saved_at": "2026-12-16 07:42",
     "close": 194.25,
@@ -59,10 +104,10 @@
       "consensus": "看漲",
       "rf_acc": 0.4848,
       "lr_acc": 0.5152,
-      "actual_date": null,
-      "actual_close": null,
-      "actual_return": null,
-      "hit": null
+      "actual_date": "2026-12-17",
+      "actual_close": 202.15,
+      "actual_return": 0.05617,
+      "hit": true
     },
     "h5": {
       "rf_prob_up": 0.5944,
@@ -104,9 +149,9 @@
       "consensus": "看漲",
       "rf_acc": 0.5108,
       "lr_acc": 0.5022,
-      "actual_date": "2026-12-16",
-      "actual_close": 194.25,
-      "actual_return": -0.00868,
+      "actual_date": "2026-12-15",
+      "actual_close": 191.4,
+      "actual_return": -0.02322,
       "hit": false
     },
     "h5": {
